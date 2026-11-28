@@ -30,8 +30,8 @@ data Physics = Physics {initU :: Float, initV :: Float, initW :: Float, gravity 
 
 data Debug = Debug {verboseMode :: [Char], saveGameTest :: [Char], debugSet :: [[Char]], debugSymbols :: [[[Char]]]} deriving (Generic, Show)
 
-data Misc = Misc {splashImage :: [Char], probC :: Int, onScreenMetrics :: [Char], versionString :: [Char], surveyStart :: Int, surveySize :: Int}
-                 deriving (Generic, Show)
+data Misc = Misc {splashImage :: [Char], probC :: Int, onScreenMetrics :: [Char], versionString :: [Char], surveyStart :: Int, surveySize :: Int,
+                  showFrameTimes :: [Char]} deriving (Generic, Show)
 
 data EngineConfig = EngineConfig {map :: Map, assets :: Assets, saveGames :: SaveGames, controls :: Controls, graphics :: Graphics, sound :: Sound,
                                   physics :: Physics, debug :: Debug, misc :: Misc} deriving (Generic, Show)
@@ -67,7 +67,7 @@ defPhysics = Physics {initU = 24.5, initV = 24.5, initW = 0.2, gravity = -1.125,
 
 defDebug = Debug {verboseMode = "n", saveGameTest = "n", debugSet = [], debugSymbols = []}
 
-defMisc = Misc {splashImage = "off", probC = 0, onScreenMetrics = "low", versionString = "...", surveyStart = -95, surveySize = 190}
+defMisc = Misc {splashImage = "off", probC = 0, onScreenMetrics = "low", versionString = "...", surveyStart = -95, surveySize = 190, showFrameTimes = "n"}
 
 defConfig = EngineConfig {Config.map = defMap, assets = defAssets, saveGames = defSaveGames, controls = defControls, graphics = defGraphics, sound = defSound,
                           physics = defPhysics, debug = defDebug, misc = defMisc}

@@ -6,6 +6,7 @@
 module Main where
 
 import System.IO
+import System.Clock
 import Foreign
 import Foreign.C.String
 import Foreign.C.Types
@@ -327,8 +328,10 @@ startGame context physics control_ref uniform p_bind map_text conf_reg sound_arr
       tid <- forkIO (updatePlayWrapper0 (Io_box {uniform_ = uniform, p_bind_ = p_bind, control_ = Just control_ref}) state_ref
                                         game_state False (CFG.minFrameT (CFG.graphics conf_reg)) physics
                                         look_up_ 0 t_log (SEQ.empty) 60)
+      putStr ("\n[")
       result <- showFrame p_bind uniform (p_mt_matrix, p_light_buffer) (p_f_table0, p_f_table1) 0 0 0 0 0 state_ref w_grid f_grid obj_grid look_up_
-                          camera_to_clip (array (0, 5) [(i, (0, [])) | i <- [0..5]]) conf_reg
+                          camera_to_clip (array (0, 5) [(i, (0, [])) | i <- [0..5]]) conf_reg 0 (0, 0) 0
+      putStr ("]")
       killThread tid
       putMVar result_ result
     else do
@@ -348,8 +351,10 @@ startGame context physics control_ref uniform p_bind map_text conf_reg sound_arr
         tid <- forkIO (updatePlayWrapper0 (Io_box {uniform_ = uniform, p_bind_ = p_bind, control_ = Just control_ref}) state_ref
                                           ((fromJust loaded_state) {soundArray = (sound_array, setup_music)}) False (CFG.minFrameT (CFG.graphics conf_reg)) physics
                                           look_up_ 0 t_log (SEQ.empty) 60)
+        putStr ("\n[")
         result <- showFrame p_bind uniform (p_mt_matrix, p_light_buffer) (p_f_table0, p_f_table1) 0 0 0 0 0 state_ref w_grid f_grid obj_grid look_up_
-                            camera_to_clip (array (0, 5) [(i, (0, [])) | i <- [0..5]]) conf_reg
+                            camera_to_clip (array (0, 5) [(i, (0, [])) | i <- [0..5]]) conf_reg 0 (0, 0) 0
+        putStr ("]")
         killThread tid
         putMVar result_ result
       else do
@@ -633,9 +638,9 @@ detBufferLen s0 = fromIntegral (length (mobile_lights s0))
 showFrame :: (UArray Int Word32, Int) -> UArray Int Int32 -> (Ptr GLfloat, Ptr GLfloat) -> (Ptr Int, Ptr Int) -> Float -> Float -> Float -> Int -> Int
              -> MVar Game_state -> Array (Int, Int, Int) Wall_grid -> Array (Int, Int, Int) Floor_grid
              -> Array (Int, Int, Int) Obj_grid -> UArray (Int, Int) Float -> Matrix Float -> Array Int (Int, [Int])
-             -> CFG.EngineConfig -> IO Game_state
+             -> CFG.EngineConfig -> Integer -> (Integer, Integer) -> Int -> IO Game_state
 showFrame p_bind uniform (p_mt_matrix, p_light_buffer) filter_table u v w a a' state_ref w_grid f_grid obj_grid lookUp camera_to_clip msg_queue
-          conf_reg =
+          conf_reg t1_last (t_logic, t_render) c =
   let survey_start = CFG.surveyStart (CFG.misc conf_reg)
       survey_size = CFG.surveySize (CFG.misc conf_reg)
       survey0 = multiSurvey (modAngle a survey_start) survey_size u v (truncate u) (truncate v) w_grid f_grid obj_grid lookUp 2 0 [] []
@@ -645,7 +650,9 @@ showFrame p_bind uniform (p_mt_matrix, p_light_buffer) filter_table u v w a a' s
       world_to_clip0 = multStd camera_to_clip (worldToCamera (-u) (-v) (-w) a lookUp)
       world_to_clip1 = multStd camera_to_clip (worldToCamera (- (fst view_circle')) (- (snd view_circle')) (-w) (modAngle (modAngle a' a) 314) lookUp)
   in do
+  t0 <- getTime Monotonic
   game_state <- takeMVar state_ref
+  t1 <- getTime Monotonic
   glClear (GL_COLOR_BUFFER_BIT .|. GL_DEPTH_BUFFER_BIT)
   if view_mode (s0_ game_state) == 0 then loadArray (toList world_to_clip0) (castPtr p_mt_matrix) 0
   else do
@@ -706,11 +713,19 @@ showFrame p_bind uniform (p_mt_matrix, p_light_buffer) filter_table u v w a a' s
   if event_context game_state == PlayerDied then do
     threadDelay 5000000
     return game_state {event_context = ReturnMainMenu}
+  else if event_context game_state == None && CFG.showFrameTimes (CFG.misc conf_reg) == "y" && c == 59 then do
+    putStr (show (div t_logic 60) ++ ", ")
+    putStr (show (div t_render 60) ++ ", ")
+    hFlush stdout
+    swapBuffers
+    showFrame p_bind uniform (p_mt_matrix, p_light_buffer) filter_table (pos_u (s0_ game_state)) (pos_v (s0_ game_state)) (pos_w (s0_ game_state))
+              (angle (s0_ game_state)) (view_angle (s0_ game_state)) state_ref (w_grid_ game_state) f_grid obj_grid lookUp camera_to_clip (snd msg_residue)
+              conf_reg (toNanoSecs t1) (0, 0) 0
   else if event_context game_state == None then do
     swapBuffers
     showFrame p_bind uniform (p_mt_matrix, p_light_buffer) filter_table (pos_u (s0_ game_state)) (pos_v (s0_ game_state)) (pos_w (s0_ game_state))
               (angle (s0_ game_state)) (view_angle (s0_ game_state)) state_ref (w_grid_ game_state) f_grid obj_grid lookUp camera_to_clip (snd msg_residue)
-              conf_reg
+              conf_reg (toNanoSecs t1) (t_logic + (toNanoSecs t1 - toNanoSecs t0), t_render + (toNanoSecs t0 - t1_last)) (c + 1)
   else return game_state
 
 -- These two functions iterate through the message queue received from the game logic thread.  They manage the appearance and expiry of on screen messages

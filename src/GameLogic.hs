@@ -1568,8 +1568,7 @@ linkGplc0 phase_flag init_flag queue_start (x0:x1:xs) (z0:z1:z2:zs) game_state w
         linkGplc0 True False False (x0:x1:xs) (z0:z1:z2:zs)
                   (game_state {event_context = event_context_ run_gplc', f_grid_ = f_grid__ run_gplc', s0_ = limitMobileLights (s0__ run_gplc'), s1_ = s1__ run_gplc'})
                   (w_grid_upd_ run_gplc') (obj_grid_upd_ run_gplc') lookUp
-      else do
-        putStr ("\nSignal addressed to Obj_grid " ++ show target1 ++ " but this element is not set to run programs from.")
+      else
         linkGplc0 True False False (x0:x1:xs) (z0:z1:z2:zs) (game_state {s1_ = (s1_ game_state) {sig_q = tail (sig_q (s1_ game_state))}}) w_grid_upd
                   obj_grid_upd lookUp
   else do
