@@ -249,11 +249,11 @@ vec4 totalLight = vec4(0.0, 0.0, 0.0, 0.0);
 
 for (int n = 0; n < numLights; n++)
 {
-  lightDifference = modelInWorldPosition - mobileLightPositions[n];
+  lightDifference = mobileLightPositions[n] - modelInWorldPosition;
   distanceSqr = dot(lightDifference, lightDifference);
   lightDir = lightDifference * inversesqrt(distanceSqr);
   attenuation[n] = 1 / distanceSqr;
-  cosAngleIncidence[n] = dot(vertNormal, lightDir);
+  cosAngleIncidence[n] = clamp(dot(vertNormal, lightDir), 0, 1);
   totalLight = totalLight + attenuation[n] * cosAngleIncidence[n] * mobileLightIntensities[n] * diffColour;
 }
 
@@ -565,11 +565,11 @@ vec4 totalLight = vec4(0.0, 0.0, 0.0, 0.0);
 
 for (int n = 0; n < numLights; n++)
 {
-  lightDifference = modelInWorldPosition - mobileLightPositions[n];
+  lightDifference = mobileLightPositions[n] - modelInWorldPosition;
   distanceSqr = dot(lightDifference, lightDifference);
   lightDir = lightDifference * inversesqrt(distanceSqr);
   attenuation[n] = 1 / distanceSqr;
-  cosAngleIncidence[n] = dot(vertNormal, lightDir);
+  cosAngleIncidence[n] = clamp(dot(vertNormal, lightDir), 0, 1);
   totalLight = totalLight + max(attenuation[n] * shadowScaling[n] * cosAngleIncidence[n], 0.00005) * mobileLightIntensities[n] * diffColour;
 }
 
