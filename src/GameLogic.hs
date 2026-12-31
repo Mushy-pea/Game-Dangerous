@@ -975,15 +975,14 @@ npcMove :: GPLC_int -> [Int] -> [Int] -> Array (Int, Int, Int) Wall_grid -> [((I
 npcMove (GPLC_int offset) d_list (w:u:v:w1:u1:v1:blocks) w_grid w_grid_upd f_grid obj_grid obj_grid_upd s0 s1 lookUp location =
   let context = NPC_context {npcIndex = d_list !! (8 :: Int), npcVoxel = (w, u, v), npcWGrid = w_grid, npcFGrid = f_grid, npcObjGrid = obj_grid,
                              npcS0 = s0, npcLookUp = lookUp}
-      base_id = d_list !! (9 :: Int)
       char_state = npcState context s1
       (w_grid_upd', obj_grid_upd', s1') =
         case planStep context char_state of
           Attack_player -> attackPlayer context location s1
           Wait_in_voxel -> waitInVoxel context location s1
-          Enter_voxel next_voxel -> enterVoxel context location offset base_id next_voxel s1
+          Enter_voxel next_voxel -> enterVoxel context location offset next_voxel s1
           Walk_within_voxel -> walkWithinVoxel context location s1
-          Start_ramp ramp_voxel -> startRamp context location offset base_id ramp_voxel s1
+          Start_ramp ramp_voxel -> startRamp context location offset ramp_voxel s1
           Climb_ramp -> climbRamp context location s1
           Finish_ramp exit_voxel -> finishRamp context location offset exit_voxel s1
           Abandon_descent -> abandonDescent context location s1
@@ -1005,7 +1004,7 @@ planStep context char_state
 -- This function handles the case where the NPC is about to leave its current voxel, by walking into the next one or getting on a ramp.
 planVoxelExit :: NPC_context -> NPC_state -> NPC_step
 planVoxelExit context char_state
-  | next_voxel == player = if attack_mode char_state && binaryDice_ 10 (npcS0 context) then Attack_player
+  | next_voxel == player = if attack_mode char_state && binaryDice_ 2 (npcS0 context) then Attack_player
                            else Wait_in_voxel
   | dir >= 0 = if isNothing (obj ((npcWGrid context) ! (modelIndex next_voxel))) || next_voxel == (w, u, v) then Enter_voxel next_voxel
                else Wait_in_voxel
@@ -1059,6 +1058,18 @@ updModel context index f =
 placeModel :: (Float, Float, Float) -> Obj_place -> Obj_place
 placeModel (fg_w, fg_u, fg_v) model = model {w__ = fg_w, u__ = fg_u, v__ = fg_v}
 
+-- The model an NPC is currently represented by.
+currentModel :: NPC_context -> Obj_place
+currentModel context = fromMaybe def_obj_place (obj ((npcWGrid context) ! (modelIndex (npcVoxel context))))
+
+-- An NPC is represented by a copy of a template model held in the map, with one template for each direction an NPC can face.  The templates for
+-- directions 1 to 8 are at indices (-1, 0, 3) to (-1, 0, 10) of Wall_grid.  The one at (-1, 0, 2) is used if the NPC is boxed in (direction 0).
+-- The NPC keeps its own obj_flag rather than taking that of the template, because the renderer only draws one object with a given obj_flag per frame (see
+-- BuildModel.filterSurv).  If NPCs shared a flag then only one of them would be visible at a time.
+modelFacing :: NPC_context -> Int -> (Float, Float, Float) -> Wall_grid
+modelFacing context dir position =
+  updModel context (-1, 0, 2 + dir) (\template -> placeModel position (template {obj_flag = obj_flag (currentModel context)}))
+
 -- Each step an NPC takes ends with a signal being sent to the voxel its GPLC program will be in on the next tick, so that the program runs again.
 signalNpc :: NPC_context -> (Int, Int, Int) -> (Int, Int, Int) -> Play_state1 -> Play_state1
 signalNpc context location voxel s1 =
@@ -1075,14 +1086,12 @@ attackPlayer context location s1 =
 waitInVoxel :: NPC_context -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
 waitInVoxel context location s1 = ([], [], signalNpc context location (npcVoxel context) s1)
 
--- The model placed in the next voxel is a copy of a template held at a fixed position in the map.  This is also the point where the location of the NPC and the
--- details of any fireball thrown are passed to its GPLC program.
-enterVoxel :: NPC_context -> (Int, Int, Int) -> Int -> Int -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
-enterVoxel context location offset base_id (w, u, v) s1 =
+-- This is the point where the location of the NPC and the details of any fireball thrown are passed to its GPLC program.
+enterVoxel :: NPC_context -> (Int, Int, Int) -> Int -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
+enterVoxel context location offset (w, u, v) s1 =
   let char_state = npcState context s1
       dir_vector' = walkVector context char_state
-      model_template = (-1, 0, 2)
-      model = updModel context model_template (\m -> placeModel (fg_position char_state) (m {ident_ = charRotation 0 (direction char_state) base_id}))
+      model = modelFacing context (direction char_state) (fg_position char_state)
       char_state' = char_state {dir_vector = dir_vector', fg_position = add_vel_pos (fg_position char_state) dir_vector', ticks_left0 = 1, fireball_state = [],
                                 node_locations = [w, u, v, 0, 0, 0]}
   in
@@ -1100,12 +1109,13 @@ walkWithinVoxel context location s1 =
       signalNpc context location (npcVoxel context) (setNpcState context char_state' s1))
 
 -- While an NPC is on a ramp the ramp is made solid (Obj_grid type 2) and climb_flag is set to 1, which allows the GPLC program to stop calling npc_decision.
-startRamp :: NPC_context -> (Int, Int, Int) -> Int -> Int -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
-startRamp context location offset base_id (ramp_w, ramp_u, ramp_v) s1 =
+startRamp :: NPC_context -> (Int, Int, Int) -> Int -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
+startRamp context location offset (ramp_w, ramp_u, ramp_v) s1 =
   let char_state = npcState context s1
       dir = direction char_state
       ramp_voxel = (ramp_w, ramp_u, ramp_v)
-      model = updModel context (modelIndex (npcVoxel context)) (\m -> m {ident_ = charRotation 0 (npc_dir_remap dir) base_id})
+      old_model = currentModel context
+      model = modelFacing context (npc_dir_remap dir) (w__ old_model, u__ old_model, v__ old_model)
       char_state' = char_state {fg_position = adjustFgPosition (fst__ (npcVoxel context)) ramp_u ramp_v dir, ticks_left0 = 41,
                                 node_locations = [ramp_w, ramp_u, ramp_v, 0, 0, 0]}
   in
