@@ -77,11 +77,11 @@ float attenuation[6];
 
 for (int n = 0; n < numLights; n++)
 {
-  lightDifference = modelInWorldPosition - worldLightPositions[n];
+  lightDifference = worldLightPositions[n] - modelInWorldPosition;
   distanceSqr = dot(lightDifference, lightDifference);
   lightDir = lightDifference * inversesqrt(distanceSqr);
   attenuation[n] = 1 / distanceSqr;
-  cosAngleIncidence[n] = dot(vertNormal, lightDir);
+  cosAngleIncidence[n] = clamp(dot(vertNormal, lightDir), 0, 1);
 }
 
 vec4 totalLight = (attenuation[0] * lmap_t0[t] * cosAngleIncidence[0] * lightIntensities[0] * diffColour) + (attenuation[1] * lmap_t1[t] * cosAngleIncidence[1] * lightIntensities[1] * diffColour);
@@ -170,11 +170,11 @@ float attenuation[6];
 
 for (int n = 0; n < numLights; n++)
 {
-  lightDifference = modelInWorldPosition - worldLightPositions[n];
+  lightDifference = worldLightPositions[n] - modelInWorldPosition;
   distanceSqr = dot(lightDifference, lightDifference);
   lightDir = lightDifference * inversesqrt(distanceSqr);
   attenuation[n] = 1 / distanceSqr;
-  cosAngleIncidence[n] = dot(vertNormal, lightDir);
+  cosAngleIncidence[n] = clamp(dot(vertNormal, lightDir), 0, 1);
 }
 
 vec4 diffColour = texture(tex_unit0, tex_coord);
@@ -666,7 +666,7 @@ uniform float lmap_t1[240];
 uniform int t;
 
 float lightAttenuation (in vec3 fragPos, in vec3 lightPos, out vec3 lightDir) {
-vec3 lightDifference = fragPos - lightPos;
+vec3 lightDifference = lightPos - fragPos;
 float distanceSqr = dot(lightDifference, lightDifference);
 lightDir = lightDifference * inversesqrt(distanceSqr);
 return (1 / distanceSqr);

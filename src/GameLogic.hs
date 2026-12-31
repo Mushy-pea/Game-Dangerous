@@ -504,7 +504,7 @@ scaleDamage :: Int -> Float
 scaleDamage gems =
   let scaling_factor = 1.145521
       damage_negation = 1 - (((2.718282 ** ((fromIntegral gems) / 50)) - 1) / scaling_factor) / 4.5
-  in damage_negation
+  in 0
 
 -- Called from project_update, npcMove and npc_damage.  Used to determine the damage taken by the player and non - player characters from adverse events.
 detDamage :: ([Char], Int, Int, Int) -> Bool -> Play_state0 -> Play_state1 -> Int
@@ -689,99 +689,208 @@ shiftFireballPos dir u v =
   else if dir == 7 then (u, v - 1.1)
   else (u + 1.1, v - 1.1)
 
--- This function is used by npcDecision to update the Play_state1 structure.
-s1' :: Play_state1 -> [Int] -> Maybe Bool -> Maybe Int -> Maybe Int -> Maybe [(Int, Int)] -> Maybe Int -> Maybe Int -> Maybe Int -> Maybe Int -> Maybe Int
-       -> Play_state1
-s1' s1 d_list finalAppr' direction' lastDir' fireball_state' ticks_left0' ticks_left1' target_w'' target_u'' target_v'' =
-  let char_state = (npc_states s1) ! (d_list !! (8 :: Int))
-  in
-  s1 {npc_states = (npc_states s1) // [(d_list !! (8 :: Int), char_state {finalAppr = fromMaybe (finalAppr char_state) finalAppr',
-      direction = fromMaybe (direction char_state) direction', lastDir = fromMaybe (lastDir char_state) lastDir',
-      fireball_state = fromMaybe (fireball_state char_state) fireball_state', ticks_left0 = fromMaybe (ticks_left0 char_state) ticks_left0',
-      ticks_left1 = fromMaybe (ticks_left1 char_state) ticks_left1', target_w' = fromMaybe (target_w' char_state) target_w'',
-      target_u' = fromMaybe (target_u' char_state) target_u'',
-      target_v' = fromMaybe (target_v' char_state) target_v''})]}
+-- An overview of NPC behaviour
+-- ----------------------------
+-- An NPC is driven by a GPLC program that calls npc_decision and then npc_move on each tick the NPC is active for.  The division of labour is as follows.
+--
+--   npcDecision: Decides where the NPC wants to go and in which direction it should set off to get there (the direction and lastDir fields of NPC_state).
+--                It also decides if the NPC throws a fireball.  Nothing is moved.
+--   npcMove:     Attempts to carry out that decision by updating the position of the NPC, its 3D model (in Wall_grid) and its GPLC program (in Obj_grid).
+--
+-- Both are split into a planning stage, which works out what the NPC should do and returns it as a value (of type NPC_action or NPC_step respectively), and
+-- a stage that applies the plan to the game state.  To understand or change how NPCs behave, start with type1Action and planStep.
+--
+-- Some of the fields in NPC_state are used to encode more than one thing.
+--
+--   direction:   0        The NPC is boxed in and has nowhere to go.
+--                1 to 8   The NPC is walking on the flat (see npcDirTable).
+--                -1 to -4 The NPC is descending a ramp (see rampClimb).
+--                -5 to -8 The NPC is ascending a ramp (see rampClimb).
+--   lastDir:     For type 1 NPCs, the last direction walked in on the flat.  This is retained while the NPC is on a ramp.
+--   ticks_left0: 0        The NPC is about to leave its current voxel, so a new decision is needed and npcMove must check the way ahead is free.
+--                1        The NPC is walking within its current voxel, or has reached the end of a ramp.
+--                2 to 41  The number of ticks left until the NPC reaches the end of the ramp it is on, plus one.
+--   ticks_left1: The number of ticks left until an NPC that is wandering around gives up on its current destination and picks another.
+--
+-- NPCs of type 0 and 1 share one behavioural model, which is referred to as type 1 here.
 
+-- This type holds the things that NPC logic needs to know about but doesn't change, so that they can be passed around as one value.
+data NPC_context = NPC_context {npcIndex :: Int, npcVoxel :: (Int, Int, Int), npcWGrid :: Array (Int, Int, Int) Wall_grid,
+npcFGrid :: Array (Int, Int, Int) Floor_grid, npcObjGrid :: Array (Int, Int, Int) Obj_grid, npcS0 :: Play_state0, npcLookUp :: UArray (Int, Int) Float}
+
+-- Where an NPC should head for next.  If its destination is on another level this is the ramp that leads towards it, otherwise it is the destination itself.
+data NPC_waypoint = Final_approach (Int, Int) | Via_ramp (Int, Int)
+
+-- The result of a line of sight check, which chkLineSight encodes as an integer.  Blocked_after holds the distance to the obstruction and Ramp_ahead holds the
+-- (negative) direction the NPC will be moving in if it gets on the ramp.
+data NPC_sight = Path_clear | Blocked_after Int | Ramp_ahead Int
+
+-- The possible outcomes of the type 1 decision logic.  Walk_and_fire holds the direction to walk in and the angle to throw the fireball at.
+data NPC_action = Walk Int | Walk_and_fire Int Int | Board_ramp Int
+
+npcState :: NPC_context -> Play_state1 -> NPC_state
+npcState context s1 = (npc_states s1) ! (npcIndex context)
+
+setNpcState :: NPC_context -> NPC_state -> Play_state1 -> Play_state1
+setNpcState context char_state s1 = s1 {npc_states = (npc_states s1) // [(npcIndex context, char_state)]}
+
+playerVoxel :: Play_state0 -> (Int, Int, Int)
+playerVoxel s0 = (truncate (pos_w s0), truncate (pos_u s0), truncate (pos_v s0))
+
+-- The game clock and a value from 0 - 99 used to make pseudorandom choices, respectively.
+npcGameT, npcDiceRoll :: Play_state0 -> Int
+npcGameT s0 = fst__ (gameClock s0)
+npcDiceRoll s0 = (prob_seq s0) ! (mod (npcGameT s0) 240)
+
+npcRandTarget :: NPC_context -> (Int, Int, Int)
+npcRandTarget context =
+  let upper_bound = snd (bounds (npcWGrid context))
+  in detRandTarget (npcS0 context) (snd__ upper_bound) (third_ upper_bound)
+
+-- The five values in the value block of an NPC's GPLC program that tell it to launch a fireball: a flag, the launch position (w, u, v) and the launch angle.
+fireballValues :: Int -> (Float, Float, Float) -> Int -> [(Int, Int)]
+fireballValues offset (fb_w, fb_u, fb_v) a =
+  [(offset, 1), (offset + 1, flToInt fb_w), (offset + 2, flToInt fb_u), (offset + 3, flToInt fb_v), (offset + 4, a)]
+
+-- This function is the entry point to the NPC decision logic and is called when the GPLC op - code npc_decision is run.  The first argument must be 0.
+-- The second and target_w arguments are no longer used, but have been kept so that the interface to runGplc is unchanged.
 npcDecision :: Int -> Int -> GPLC_int -> Int -> Int -> Int -> [Int] -> [Int] -> Array (Int, Int, Int) Wall_grid -> Array (Int, Int, Int) Floor_grid
                -> Array (Int, Int, Int) Obj_grid -> [((Int, Int, Int), (Int, [(Int, Int)]))] -> Play_state0 -> Play_state1 -> UArray (Int, Int) Float
                -> ([((Int, Int, Int), (Int, [(Int, Int)]))], Play_state1)
 npcDecision 0 flag (GPLC_int offset) target_w target_u target_v d_list (w:u:v:xs) w_grid f_grid obj_grid obj_grid_upd s0 s1 lookUp =
-  let char_state = (npc_states s1) ! (d_list !! (8 :: Int))
-      rand_target = detRandTarget s0 (snd__ (snd (bounds w_grid))) (third_ (snd (bounds w_grid)))
-      fg_pos = fg_position char_state
-      tr0 = truncate (pos_w s0)
-      tr1 = truncate (pos_u s0)
-      tr2 = truncate (pos_v s0)
+  let context = NPC_context {npcIndex = d_list !! (8 :: Int), npcVoxel = (w, u, v), npcWGrid = w_grid, npcFGrid = f_grid, npcObjGrid = obj_grid,
+                             npcS0 = s0, npcLookUp = lookUp}
+      char_state = npcState context s1
+      type2_decision = type2Decision context offset (target_u, target_v) s1
   in
-  if npc_type char_state == 2 && ticks_left0 char_state == 0 then
-    if attack_mode char_state && tr0 == w then npcDecision 3 1 (GPLC_int offset) tr0 tr1 tr2 d_list (w:u:v:xs) w_grid f_grid obj_grid obj_grid_upd s0
-                                                           (s1' s1 d_list (j True) n n n n n n n n) lookUp
-    else if ticks_left1 char_state == 0 || (u == target_u' char_state && v == target_v' char_state) then
-      npcDecision 3 1 (GPLC_int offset) w (snd__ rand_target) (third_ rand_target) d_list (w:u:v:xs) w_grid f_grid obj_grid obj_grid_upd s0
-                  (s1' s1 d_list (j False) n n n n (j 1000) n (j (snd__ rand_target)) (j (third_ rand_target))) lookUp
-    else npcDecision 3 1 (GPLC_int offset) w (target_u' char_state) (target_v' char_state) d_list (w:u:v:xs) w_grid f_grid obj_grid obj_grid_upd s0
-                     (s1' s1 d_list (j False) n n n n (j ((ticks_left1 char_state) - 1)) n (j target_u) (j target_v)) lookUp
-  else if npc_type char_state < 2 && (u /= truncate (snd__ fg_pos + fst (dir_vector char_state)) || v /= truncate (third_ fg_pos + snd (dir_vector char_state))) then
-    if attack_mode char_state == True then npcDecision 1 0 (GPLC_int offset) (truncate (pos_w s0)) (truncate (pos_u s0)) (truncate (pos_v s0)) d_list (w:u:v:xs) w_grid
-                                                       f_grid obj_grid obj_grid_upd s0 (s1' s1 d_list n n n n (j 0) (j 0) (j 0) (j 0) (j 0)) lookUp
-    else if ticks_left1 char_state < 1 || (w == target_w' char_state && u == target_u' char_state && v == target_v' char_state) then
-      npcDecision 1 0 (GPLC_int offset) (fst__ rand_target) (snd__ rand_target) (third_ rand_target) d_list (w:u:v:xs) w_grid f_grid obj_grid obj_grid_upd s0
-                  (s1' s1 d_list n n n n (j 0) (j 1000) (j (fst__ rand_target)) (j (snd__ rand_target)) (j (third_ rand_target))) lookUp
-    else npcDecision 1 0 (GPLC_int offset) (target_w' char_state) (target_u' char_state) (target_v' char_state) d_list (w:u:v:xs) w_grid f_grid obj_grid obj_grid_upd s0
-                     (s1' s1 d_list n n n n (j 0) (j ((ticks_left1 char_state) - 1)) (j (target_w' char_state)) (j (target_u' char_state)) (j (target_v' char_state))) lookUp
-  else if npc_type char_state < 2 then
-    (obj_grid_upd, s1' s1 d_list n n n n (j 1) (j ((ticks_left1 char_state) - 1)) (j (target_w' char_state)) (j (target_u' char_state)) (j (target_v' char_state)))
-  else (obj_grid_upd,
-        s1' s1 d_list n n n n (j (ticks_left0 char_state)) (j ((ticks_left1 char_state) - 1)) (j (target_w' char_state)) (j (target_u' char_state)) (j (target_v' char_state)))
-npcDecision 1 flag (GPLC_int offset) target_w target_u target_v d_list (w:u:v:xs) w_grid f_grid obj_grid obj_grid_upd s0 s1 lookUp =
-  let char_state = (npc_states s1) ! (d_list !! (8 :: Int))
-      down_ramp = local_down_ramp (f_grid ! (w, div u 2, div v 2))
-      up_ramp = local_up_ramp (f_grid ! (w, div u 2, div v 2))
+  if npc_type char_state < 2 then (obj_grid_upd, type1Decision context offset s1)
+  else if npc_type char_state == 2 && ticks_left0 char_state == 0 then (fst type2_decision ++ obj_grid_upd, snd type2_decision)
+  else (obj_grid_upd, setNpcState context (char_state {ticks_left1 = ticks_left1 char_state - 1}) s1)
+
+-- Type 1 NPCs only make a decision when their next step will take them out of the voxel they are in.  The decision is made in three stages: choose a
+-- destination, find the waypoint on the way to it and then choose an action that will take the NPC towards the waypoint.
+type1Decision :: NPC_context -> Int -> Play_state1 -> Play_state1
+type1Decision context offset s1 =
+  let char_state = npcState context s1
+      (w, u, v) = npcVoxel context
+      (fg_w, fg_u, fg_v) = fg_position char_state
+      (vel_u, vel_v) = dir_vector char_state
+      staying_in_voxel = u == truncate (fg_u + vel_u) && v == truncate (fg_v + vel_v)
+      (destination, char_state') = type1Destination context char_state
+      waypoint = findWaypoint context destination
+      final_approach = case waypoint of
+                         Final_approach _ -> True
+                         Via_ramp _ -> False
+      action = type1Action context (fireballAllowed context s1) char_state' waypoint
   in
-  if w == target_w then npcDecision (2 + flag) flag (GPLC_int offset) target_w target_u target_v d_list (w:u:v:xs) w_grid f_grid obj_grid obj_grid_upd s0
-                                    (s1' s1 d_list (j True) n n n n n n n n) lookUp
-  else if w > target_w then npcDecision (2 + flag) flag (GPLC_int offset) w ((fst down_ramp) * 2) ((snd down_ramp) * 2) d_list (w:u:v:xs) w_grid f_grid obj_grid
-                                        obj_grid_upd s0 (s1' s1 d_list (j False) n n n n n n n n) lookUp
-  else npcDecision (2 + flag) flag (GPLC_int offset) w ((fst up_ramp) * 2) ((snd up_ramp) * 2) d_list (w:u:v:xs) w_grid f_grid obj_grid obj_grid_upd s0
-                   (s1' s1 d_list (j False) n n n n n n n n) lookUp
-npcDecision 2 flag (GPLC_int offset) target_w target_u target_v d_list (w:u:v:xs) w_grid f_grid obj_grid obj_grid_upd s0 s1 lookUp =
-  let char_state = (npc_states s1) ! (d_list !! (8 :: Int))
-      fg_pos = fg_position char_state
-      a = vectorToAngle (((fromIntegral target_u) + 0.5) - snd__ fg_pos) (((fromIntegral target_v) + 0.5) - third_ fg_pos)
-      qa = quantiseAngle a
-      line_sight0 = chkLineSight 2 (fst qa) w u v (snd__ (fg_position char_state), third_ (fg_position char_state)) target_u target_v w_grid f_grid obj_grid
-                                 lookUp
-      line_sight1 = chkLineSight 3 (fst qa) w u v (snd__ (fg_position char_state), third_ (fg_position char_state)) target_u target_v w_grid f_grid obj_grid
-                                 lookUp
-      another_dir_ = anotherDir True (delete (snd qa) [1..8]) 7 w u v (snd__ fg_pos, third_ fg_pos) w_grid f_grid obj_grid lookUp s0
-      fb_pos = shiftFireballPos (snd qa) (snd__ fg_pos) (third_ fg_pos)
+  if staying_in_voxel then setNpcState context (char_state {ticks_left0 = 1, ticks_left1 = ticks_left1 char_state - 1}) s1
+  else applyType1Action context offset action (char_state' {ticks_left0 = 0, finalAppr = final_approach}) s1
+
+-- An NPC in attack mode always heads for the player.  Otherwise it wanders around, heading for a pseudorandom destination until it either gets there or runs out
+-- of time and picks another.  The NPC_state returned has been updated to remember the choice.
+type1Destination :: NPC_context -> NPC_state -> ((Int, Int, Int), NPC_state)
+type1Destination context char_state
+  | attack_mode char_state = (playerVoxel (npcS0 context), char_state {ticks_left1 = 0, target_w' = 0, target_u' = 0, target_v' = 0})
+  | ticks_left1 char_state < 1 || npcVoxel context == current_target =
+    (rand_target, char_state {ticks_left1 = 1000, target_w' = fst__ rand_target, target_u' = snd__ rand_target, target_v' = third_ rand_target})
+  | otherwise = (current_target, char_state {ticks_left1 = ticks_left1 char_state - 1})
+  where current_target = (target_w' char_state, target_u' char_state, target_v' char_state)
+        rand_target = npcRandTarget context
+
+-- The preprocessed map tells us which ramp to take from here to get to the level above or below.
+findWaypoint :: NPC_context -> (Int, Int, Int) -> NPC_waypoint
+findWaypoint context (target_w, target_u, target_v)
+  | w == target_w = Final_approach (target_u, target_v)
+  | w > target_w = Via_ramp (rampVoxel (local_down_ramp floor_tile))
+  | otherwise = Via_ramp (rampVoxel (local_up_ramp floor_tile))
+  where (w, u, v) = npcVoxel context
+        floor_tile = (npcFGrid context) ! (w, div u 2, div v 2)
+
+-- Each element of Floor_grid covers a two by two block of voxels, so this maps the position of a ramp in Floor_grid to that of its first voxel.
+rampVoxel :: (Int, Int) -> (Int, Int)
+rampVoxel (ramp_u, ramp_v) = (ramp_u * 2, ramp_v * 2)
+
+-- This is the heart of the type 1 behavioural model.  In order of priority the NPC will:
+--   1. Get on a ramp if it is trying to reach another level and the ramp is right in front of it.
+--   2. Avoid an obstruction by turning in a pseudorandom viable direction, if the obstruction is within avoid_dist of the NPC.
+--   3. Throw a fireball while walking towards the player, subject to a probability check.
+--   4. Walk towards the waypoint.
+type1Action :: NPC_context -> Bool -> NPC_state -> NPC_waypoint -> NPC_action
+type1Action context fireball_allowed char_state waypoint =
+  let (w, u, v) = npcVoxel context
+      (fg_w, fg_u, fg_v) = fg_position char_state
+      (final_approach, (target_u, target_v)) = case waypoint of
+                                                 Final_approach target -> (True, target)
+                                                 Via_ramp target -> (False, target)
+      angle_to_target = vectorToAngle (fromIntegral target_u + 0.5 - fg_u) (fromIntegral target_v + 0.5 - fg_v)
+      (quantised_angle, dir) = quantiseAngle angle_to_target
+      sight_mode = if final_approach then 2
+                   else 3
+      sight = npcSight (chkLineSight sight_mode quantised_angle w u v (fg_u, fg_v) target_u target_v (npcWGrid context) (npcFGrid context) (npcObjGrid context)
+                                     (npcLookUp context))
+      avoiding_dir = anotherDir True (delete dir [1..8]) 7 w u v (fg_u, fg_v) (npcWGrid context) (npcFGrid context) (npcObjGrid context) (npcLookUp context)
+                                (npcS0 context)
+      throw_fireball = final_approach && attack_mode char_state && fireball_allowed && npcDiceRoll (npcS0 context) < fire_prob char_state
+      advance = if throw_fireball then Walk_and_fire dir angle_to_target
+                else Walk dir
   in
-  if finalAppr char_state then
-    if line_sight0 > avoid_dist char_state || line_sight0 == 0 then
-      if (prob_seq s0) ! (mod (fst__ (gameClock s0)) 240) < fire_prob char_state && attack_mode char_state && npc_type ((npc_states s1) ! 127) /= fst__ (gameClock s0) then
-        (obj_grid_upd,
-         s1 {npc_states = (npc_states s1) // [(d_list !! (8 :: Int), char_state {direction = snd qa, lastDir = snd qa,
-             fireball_state = [(offset, 1), (offset + 1, flToInt (fst__ fg_pos)), (offset + 2, flToInt (fst fb_pos)), (offset + 3, flToInt (snd fb_pos)),
-                               (offset + 4, a)]}), (127, def_npc_state {npc_type = (fst__ (gameClock s0))})]})
-      else (obj_grid_upd, s1' s1 d_list n (j (snd qa)) (j (snd qa)) n n n n n n)
-    else (obj_grid_upd, s1' s1 d_list n (j another_dir_) (j another_dir_) n n n n n n)
-  else
-    if line_sight1 < 0 then (obj_grid_upd, s1' s1 d_list n (j line_sight1) (j (direction char_state)) n n n n n n)
-    else if line_sight1 == 0 then (obj_grid_upd, s1' s1 d_list n (j (snd qa)) (j (snd qa)) n n n n n n)
-    else if line_sight1 > avoid_dist char_state then (obj_grid_upd, s1' s1 d_list n (j (snd qa)) (j (snd qa)) n n n n n n)
-    else (obj_grid_upd, s1' s1 d_list n (j another_dir_) (j another_dir_) n n n n n n)
-npcDecision 3 flag (GPLC_int offset) target_w target_u target_v d_list (w:u:v:xs) w_grid f_grid obj_grid obj_grid_upd s0 s1 lookUp =
-  let char_state = (npc_states s1) ! (d_list !! (8 :: Int))
-      choice = cpedeDecision 0 0 (d_list !! (8 :: Int)) target_u target_v w u v w_grid f_grid obj_grid s0 s1 lookUp
-      prog = obj_grid ! (w, u, v)
-      fg_pos = fg_position char_state
-  in
-  if snd choice then
-    if (prob_seq s0) ! (mod (fst__ (gameClock s0)) 240) < fire_prob char_state then
-      (((w, u, v), (objType prog, [(offset, 1), (offset + 1, flToInt (fst__ fg_pos)), (offset + 2, flToInt (snd__ fg_pos)), (offset + 3, flToInt (third_ fg_pos)), (offset + 4, npcDirTable False (fst choice))])) : obj_grid_upd,
-       s1' s1 d_list n (j (fst choice)) n n n n n n n)
-    else (obj_grid_upd, s1' s1 d_list n (j (fst choice)) n n n n n n n)
-  else (obj_grid_upd, s1' s1 d_list n (j (fst choice)) n n n n n n n)
+  case sight of
+    Ramp_ahead ramp_dir -> Board_ramp ramp_dir
+    Blocked_after distance -> if distance > avoid_dist char_state then advance
+                              else Walk avoiding_dir
+    Path_clear -> advance
+
+npcSight :: Int -> NPC_sight
+npcSight line_sight
+  | line_sight == 0 = Path_clear
+  | line_sight > 0 = Blocked_after line_sight
+  | otherwise = Ramp_ahead line_sight
+
+-- Only one type 1 NPC is allowed to throw a fireball in each game time tick.  The last element of the npc_states array isn't used for an NPC and instead its
+-- npc_type field records the tick when a fireball was last thrown.
+fireballAllowed :: NPC_context -> Play_state1 -> Bool
+fireballAllowed context s1 = npc_type ((npc_states s1) ! 127) /= npcGameT (npcS0 context)
+
+recordFireball :: NPC_context -> Play_state1 -> Play_state1
+recordFireball context s1 = s1 {npc_states = (npc_states s1) // [(127, def_npc_state {npc_type = npcGameT (npcS0 context)})]}
+
+-- The details of a fireball are held in the fireball_state field here and only passed to the GPLC program when the NPC enters its next voxel (see enterVoxel).
+applyType1Action :: NPC_context -> Int -> NPC_action -> NPC_state -> Play_state1 -> Play_state1
+applyType1Action context offset action char_state s1 =
+  case action of
+    Walk dir -> setNpcState context (char_state {direction = dir, lastDir = dir}) s1
+    Walk_and_fire dir a ->
+      let (fg_w, fg_u, fg_v) = fg_position char_state
+          (fb_u, fb_v) = shiftFireballPos dir fg_u fg_v
+      in recordFireball context
+           (setNpcState context (char_state {direction = dir, lastDir = dir, fireball_state = fireballValues offset (fg_w, fb_u, fb_v) a}) s1)
+    Board_ramp ramp_dir -> setNpcState context (char_state {direction = ramp_dir, lastDir = direction char_state}) s1
+
+-- Type 2 NPCs (centipedes) can't use ramps, so they only attack the player if they are on the same level.  Otherwise they wander around their own level.
+type2Decision :: NPC_context -> Int -> (Int, Int) -> Play_state1 -> ([((Int, Int, Int), (Int, [(Int, Int)]))], Play_state1)
+type2Decision context offset next_target s1 =
+  let char_state = npcState context s1
+      (w, u, v) = npcVoxel context
+      ((target_u, target_v), char_state') = type2Destination context next_target char_state
+      (dir, player_in_sight) = cpedeDecision 0 0 (npcIndex context) target_u target_v w u v (npcWGrid context) (npcFGrid context) (npcObjGrid context)
+                                             (npcS0 context) s1 (npcLookUp context)
+      throw_fireball = player_in_sight && npcDiceRoll (npcS0 context) < fire_prob char_state
+      fireball = ((w, u, v), (objType ((npcObjGrid context) ! (w, u, v)), fireballValues offset (fg_position char_state) (npcDirTable False dir)))
+  in (if throw_fireball then [fireball] else [], setNpcState context (char_state' {direction = dir}) s1)
+
+-- This is the type 2 equivalent of type1Destination.  Note that when a centipede carries on towards its current target, the target it remembers is replaced with
+-- next_target, which is the target_u and target_v arguments passed to npcDecision (always zero at present).
+type2Destination :: NPC_context -> (Int, Int) -> NPC_state -> ((Int, Int), NPC_state)
+type2Destination context next_target char_state
+  | attack_mode char_state && player_w == w = ((player_u, player_v), char_state {finalAppr = True})
+  | ticks_left1 char_state == 0 || (u, v) == current_target =
+    ((rand_u, rand_v), char_state {finalAppr = False, ticks_left1 = 1000, target_u' = rand_u, target_v' = rand_v})
+  | otherwise =
+    (current_target, char_state {finalAppr = False, ticks_left1 = ticks_left1 char_state - 1, target_u' = fst next_target, target_v' = snd next_target})
+  where (w, u, v) = npcVoxel context
+        (player_w, player_u, player_v) = playerVoxel (npcS0 context)
+        (rand_w, rand_u, rand_v) = npcRandTarget context
+        current_target = (target_u' char_state, target_v' char_state)
 
 detDirVector :: Int -> Float -> UArray (Int, Int) Float -> (Float, Float)
 detDirVector dir speed lookUp =
@@ -811,8 +920,8 @@ rampClimb dir c (fg_w, fg_u, fg_v) =
   else if dir == -7 then (fg_w + 0.025 * fromIntegral c, fg_u, fg_v + 0.05 * (fromIntegral c))
   else (fg_w + 0.025 * fromIntegral c, fg_u, fg_v - 0.05 * (fromIntegral c))
 
-rampFill :: Int -> Int -> Int -> Int -> a -> Terrain -> [((Int, Int, Int), a)]
-rampFill w u v dir x t =
+rampFill :: Int -> Int -> Int -> Int -> a -> [((Int, Int, Int), a)]
+rampFill w u v dir x =
   let fill_u = if div u 2 == div (u + 1) 2 then (u + 1, 1)
                else (u - 1, -1)
       fill_v = if div v 2 == div (v + 1) 2 then (v + 1, 1)
@@ -823,11 +932,6 @@ rampFill w u v dir x t =
                   else (w, u, v + 1)
   in [((w, u, v), x), ((w, fst fill_u, v), x), ((w, u, fst fill_v), x), ((w, fst fill_u, fst fill_v), x), (end_point, x)]
 
-convRampFill :: Int -> Int -> Int -> Int -> Int -> Terrain -> [Int]
-convRampFill w u v dw dir t =
-  let r = last (rampFill (w + dw) u v dir 0 t)
-  in [fst__ (fst r), snd__ (fst r), third_ (fst r)]
-
 adjustFgPosition :: Int -> Int -> Int -> Int -> (Float, Float, Float)
 adjustFgPosition w u v dir =
   if dir == -2 || dir == -5 then ((fromIntegral w) + 0.1, (fromIntegral u) + 1, (fromIntegral v) + 0.5)
@@ -835,7 +939,7 @@ adjustFgPosition w u v dir =
   else if dir == -4 || dir == -7 then ((fromIntegral w) + 0.1, (fromIntegral u) + 0.5, (fromIntegral v) + 1)
   else ((fromIntegral w) + 0.1, (fromIntegral u) + 0.5, fromIntegral v)
 
--- This function is used by npcMove and cpedeMove to update the Wall_grid structure.
+-- This function is used by cpedeMove (currently disabled) to update the Wall_grid structure.
 modWGrid :: Array (Int, Int, Int) Wall_grid -> Int -> Int -> Int -> Maybe Int -> Maybe Float -> Maybe Float -> Maybe Float -> Maybe Int -> Wall_grid
 modWGrid w_grid w u v ident_' w__' u__' v__' texture__' =
   let o_target = fromMaybe def_obj_place (obj (w_grid ! (w, u, v)))
@@ -843,7 +947,7 @@ modWGrid w_grid w u v ident_' w__' u__' v__' texture__' =
   (w_grid ! (w, u, v)) {obj = Just (o_target {ident_ = fromMaybe (ident_ o_target) ident_', w__ = fromMaybe (w__ o_target) w__',
                         u__ = fromMaybe (u__ o_target) u__', v__ = fromMaybe (v__ o_target) v__', texture__ = fromMaybe (texture__ o_target) texture__'})}
 
--- This function is used by npcMove and cpedeMove to update the Play_state1 structure.
+-- This function is used by cpedeMove (currently disabled) to update the Play_state1 structure.
 s1'' :: Play_state1 -> [Int] -> Maybe (Float, Float) -> Maybe [Int] -> Maybe (Float, Float, Float) -> Maybe Int -> Maybe [(Int, Int)] -> Maybe [Int]
         -> Maybe Int -> Maybe [Signal] -> Play_state1
 s1'' s1 d_list dir_vector' dir_list' fg_position' ticks_left0' fireball_state' node_locations' direction' next_sig_q' =
@@ -855,98 +959,186 @@ s1'' s1 d_list dir_vector' dir_list' fg_position' ticks_left0' fireball_state' n
       fireball_state = fromMaybe (fireball_state char_state) fireball_state', node_locations = fromMaybe (node_locations char_state) node_locations',
       direction = fromMaybe (direction char_state) direction'})], next_sig_q = fromMaybe (next_sig_q s1) next_sig_q'}
 
+-- The possible things a type 1 NPC can do in a single tick, each of which is carried out by the function with the corresponding name below.
+data NPC_step = Attack_player | Wait_in_voxel | Enter_voxel (Int, Int, Int) | Walk_within_voxel | Start_ramp (Int, Int, Int) | Climb_ramp |
+                Finish_ramp (Int, Int, Int) | Abandon_descent
+
+-- The changes made by a step: updates to Wall_grid, updates to Obj_grid and the new Play_state1.
+type NPC_step_result = ([((Int, Int, Int), Wall_grid)], [((Int, Int, Int), (Int, [(Int, Int)]))], Play_state1)
+
+-- This function is the entry point to the NPC movement logic and is called when the GPLC op - code npc_move is run.
+-- The offset argument points to climb_flag in the value block of the NPC's GPLC program.  The other values that are updated are positioned relative to it.
 npcMove :: GPLC_int -> [Int] -> [Int] -> Array (Int, Int, Int) Wall_grid -> [((Int, Int, Int), Wall_grid)] -> Array (Int, Int, Int) Floor_grid
            -> Array (Int, Int, Int) Obj_grid -> [((Int, Int, Int), (Int, [(Int, Int)]))] -> Play_state0 -> Play_state1 -> UArray (Int, Int) Float
            -> (Int, Int, Int)
            -> ([((Int, Int, Int), Wall_grid)], [((Int, Int, Int), (Int, [(Int, Int)]))], Play_state1)
 npcMove (GPLC_int offset) d_list (w:u:v:w1:u1:v1:blocks) w_grid w_grid_upd f_grid obj_grid obj_grid_upd s0 s1 lookUp location =
-  let char_state = (npc_states s1) ! (d_list !! (8 :: Int))
-      fgp = fg_position char_state
-      u' = truncate ((snd__ fgp) + fst dir_vector')
-      v' = truncate ((third_ fgp) + snd dir_vector')
-      u'' = \x -> if x == 0 then fst (local_up_ramp (f_grid ! (w, div u 2, div v 2))) * 2
-                  else fst (local_down_ramp (f_grid ! (w, div u 2, div v 2))) * 2
-      v'' = \x -> if x == 0 then snd (local_up_ramp (f_grid ! (w, div u 2, div v 2))) * 2
-                  else snd (local_down_ramp (f_grid ! (w, div u 2, div v 2))) * 2
-      prog = obj_grid ! (w, u, v)
-      prog' = \x y -> (objType prog, take offset (program prog) ++ [x, y] ++ drop (offset + 2) (program prog))
-      ramp_fill' = \dw -> last (rampFill (w + dw) u v (direction char_state) (-2, [(offset, 0)]) (surface (f_grid ! (w, div u 2, div v 2))))
-      dir_vector' = detDirVector (lastDir char_state) (speed char_state) lookUp
-      ramp_climb_ = rampClimb (direction char_state) (41 - ticks_left0 char_state) fgp
-      conv_ramp_fill0 = convRampFill w u v 1 (direction char_state) (surface (f_grid ! (w, div u 2, div v 2)))
-      conv_ramp_fill1 = convRampFill w u v 0 (direction char_state) (surface (f_grid ! (w, div u 2, div v 2)))
-      w_grid'1 = ((-w - 1, u, v), modWGrid w_grid (-w - 1) u v n n (j (snd__ fgp)) (j (third_ fgp)) n)
-      w_grid'2 = [((-w - 1, u', v'), modWGrid w_grid (-1) 0 2 (j (charRotation 0 (direction char_state) (d_list !! (9 :: Int)))) (j (fst__ fgp)) (j (snd__ fgp))
-                                              (j (third_ fgp)) n), ((-w - 1, u, v), def_w_grid)]
-      w_grid'3 = ((-w - 1, u, v), modWGrid w_grid (-w - 1) u v n (j (fst__ ramp_climb_)) (j (snd__ ramp_climb_)) (j (third_ ramp_climb_)) n)
-      w_grid'4 = \dw -> ([((-w - 1, u, v), def_w_grid)]
-                          ++ drop 4 (rampFill (-w - 1 + dw) u v (direction char_state) w_grid'5 (surface (f_grid ! (w, div u 2, div v 2)))))
-      w_grid'5 = modWGrid w_grid (-w - 1) u v n (j (fst__ ramp_climb_)) (j (snd__ ramp_climb_)) (j (third_ ramp_climb_)) n
-      w_grid'6 = modWGrid w_grid (-w - 1) u v (j (charRotation 0 (npc_dir_remap (direction char_state)) (d_list !! (9 :: Int)))) n n n n
-      w_grid'7 = modWGrid w_grid (-w - 1) u v (j (charRotation 0 (npc_dir_remap (direction char_state)) (d_list !! (9 :: Int)))) n n n n
-      obj_grid'1 = (take 4 (rampFill w (u'' 0) (v'' 0) (direction char_state) (2, []) (surface (f_grid ! (w, div (u'' 0) 2, div (v'' 0) 2)))))
-                   ++ [((w, u, v), (-2, [])), ((w, u'' 0, v'' 0), (-2, [(offset, 1)]))]
-      obj_grid'2 = (take 4 (rampFill (w - 1) (u'' 1) (v'' 1) (direction char_state) (2, []) (surface (f_grid ! (w - 1, div (u'' 1) 2, div (v'' 1) 2)))))
-                   ++ [((w, u, v), (-2, [])), ((w - 1, u'' 1, v'' 1), (-2, [(offset, 1)]))]
-      obj_grid'3 = take 4 (rampFill w u v (direction char_state) (0, []) (surface (f_grid ! (w, div u 2, div v 2)))) ++ [((w, u, v), (-2, [])), ramp_fill' 1]
-      obj_grid'4 = take 4 (rampFill w u v (direction char_state) (0, []) (surface (f_grid ! (w, div u 2, div v 2)))) ++ [((w, u, v), (-2, [])), ramp_fill' 0]
-      s1_1 = s1'' s1 d_list n n (j (adjustFgPosition w (u'' 0) (v'' 0) (direction char_state))) (j 41) n (j [w, u'' 0, v'' 0, 0, 0, 0]) n
-                  (j (Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u'' 0, v'' 0)} : next_sig_q s1))
-      s1_2 = s1'' s1 d_list n n (j (adjustFgPosition w (u'' 1) (v'' 1) (direction char_state))) (j 41) n (j [w - 1, u'' 1, v'' 1, 0, 0, 0]) n
-                  (j (Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w - 1, u'' 1, v'' 1)} : next_sig_q s1))
-      s1_3 = s1'' s1 d_list n n (j (add_vel_pos fgp (dir_vector char_state))) n n n n
-                  (j (Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u, v)} : next_sig_q s1))
-      s1_4 = s1'' s1 d_list n n (j ramp_climb_) (j 1) n (j (conv_ramp_fill0 ++ [0, 0, 0])) (j (npc_dir_remap (direction char_state)))
-                  (j (Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (conv_ramp_fill0 !! (0 :: Int), conv_ramp_fill0 !! (1 :: Int), conv_ramp_fill0 !! (2 :: Int))} : next_sig_q s1))
-      s1_5 = s1'' s1 d_list n n (j ramp_climb_) (j 1) n (j (conv_ramp_fill1 ++ [0, 0, 0])) (j (npc_dir_remap (direction char_state)))
-                  (j (Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (conv_ramp_fill1 !! (0 :: Int), conv_ramp_fill1 !! (1 :: Int), conv_ramp_fill1 !! (2 :: Int))} : next_sig_q s1))
-      damage = detDamage (difficulty s1) True s0 s1
+  let context = NPC_context {npcIndex = d_list !! (8 :: Int), npcVoxel = (w, u, v), npcWGrid = w_grid, npcFGrid = f_grid, npcObjGrid = obj_grid,
+                             npcS0 = s0, npcLookUp = lookUp}
+      base_id = d_list !! (9 :: Int)
+      char_state = npcState context s1
+      (w_grid_upd', obj_grid_upd', s1') =
+        case planStep context char_state of
+          Attack_player -> attackPlayer context location s1
+          Wait_in_voxel -> waitInVoxel context location s1
+          Enter_voxel next_voxel -> enterVoxel context location offset base_id next_voxel s1
+          Walk_within_voxel -> walkWithinVoxel context location s1
+          Start_ramp ramp_voxel -> startRamp context location offset base_id ramp_voxel s1
+          Climb_ramp -> climbRamp context location s1
+          Finish_ramp exit_voxel -> finishRamp context location offset exit_voxel s1
+          Abandon_descent -> abandonDescent context location s1
+  in (w_grid_upd' ++ w_grid_upd, obj_grid_upd' ++ obj_grid_upd, s1')
+
+-- This function decides what an NPC will do in the current tick, given the direction chosen by npcDecision and what is in its way.
+planStep :: NPC_context -> NPC_state -> NPC_step
+planStep context char_state
+  | ticks_left0 char_state == 0 = planVoxelExit context char_state
+  | ticks_left0 char_state == 1 && dir >= 0 = Walk_within_voxel
+  | ticks_left0 char_state == 1 = if exit_voxel == player || objType ((npcObjGrid context) ! exit_voxel) > 0 then Wait_in_voxel
+                                  else Finish_ramp exit_voxel
+  | ticks_left0 char_state > 1 = Climb_ramp
+  | otherwise = throw NPC_feature_not_implemented
+  where dir = direction char_state
+        player = playerVoxel (npcS0 context)
+        exit_voxel = rampExit context dir
+
+-- This function handles the case where the NPC is about to leave its current voxel, by walking into the next one or getting on a ramp.
+planVoxelExit :: NPC_context -> NPC_state -> NPC_step
+planVoxelExit context char_state
+  | next_voxel == player = if attack_mode char_state && binaryDice_ 10 (npcS0 context) then Attack_player
+                           else Wait_in_voxel
+  | dir >= 0 = if isNothing (obj ((npcWGrid context) ! (modelIndex next_voxel))) || next_voxel == (w, u, v) then Enter_voxel next_voxel
+               else Wait_in_voxel
+  | isAscending dir = Start_ramp (w, fst up_ramp, snd up_ramp)
+  | (w - 1, next_u, next_v) == player = Abandon_descent
+  | otherwise = Start_ramp (w - 1, fst down_ramp, snd down_ramp)
+  where dir = direction char_state
+        player = playerVoxel (npcS0 context)
+        (w, u, v) = npcVoxel context
+        (fg_w, fg_u, fg_v) = add_vel_pos (fg_position char_state) (walkVector context char_state)
+        next_u = truncate fg_u
+        next_v = truncate fg_v
+        next_voxel = (w, next_u, next_v)
+        floor_tile = (npcFGrid context) ! (w, div u 2, div v 2)
+        up_ramp = rampVoxel (local_up_ramp floor_tile)
+        down_ramp = rampVoxel (local_down_ramp floor_tile)
+
+-- The change in position per tick of an NPC that is walking on the flat.
+walkVector :: NPC_context -> NPC_state -> (Float, Float)
+walkVector context char_state = detDirVector (lastDir char_state) (speed char_state) (npcLookUp context)
+
+isAscending :: Int -> Bool
+isAscending dir = dir < -4
+
+-- The voxel an NPC on a ramp will step off into, which is on the level above the ramp if it is ascending or the same level as the ramp if it is descending.
+rampExit :: NPC_context -> Int -> (Int, Int, Int)
+rampExit context dir =
+  let (w, u, v) = npcVoxel context
+      exit_w = if isAscending dir then w + 1
+               else w
+  in fst (last (rampFill exit_w u v dir ()))
+
+-- The four voxels covered by a ramp.
+rampFootprint :: Int -> (Int, Int, Int) -> [(Int, Int, Int)]
+rampFootprint dir (w, u, v) = map fst (take 4 (rampFill w u v dir ()))
+
+-- The position of an NPC on a ramp, which is derived from its position when it got on the ramp and the time since.
+rampPosition :: NPC_state -> (Float, Float, Float)
+rampPosition char_state = rampClimb (direction char_state) (41 - ticks_left0 char_state) (fg_position char_state)
+
+-- The models of moving objects are held in the elements of Wall_grid with a negative w index.
+modelIndex :: (Int, Int, Int) -> (Int, Int, Int)
+modelIndex (w, u, v) = (-w - 1, u, v)
+
+-- Update the model at the given index of Wall_grid, leaving the rest of the element as it is.
+updModel :: NPC_context -> (Int, Int, Int) -> (Obj_place -> Obj_place) -> Wall_grid
+updModel context index f =
+  let voxel = (npcWGrid context) ! index
+  in voxel {obj = Just (f (fromMaybe def_obj_place (obj voxel)))}
+
+placeModel :: (Float, Float, Float) -> Obj_place -> Obj_place
+placeModel (fg_w, fg_u, fg_v) model = model {w__ = fg_w, u__ = fg_u, v__ = fg_v}
+
+-- Each step an NPC takes ends with a signal being sent to the voxel its GPLC program will be in on the next tick, so that the program runs again.
+signalNpc :: NPC_context -> (Int, Int, Int) -> (Int, Int, Int) -> Play_state1 -> Play_state1
+signalNpc context location voxel s1 =
+  s1 {next_sig_q = Signal {sigNum = 129, originGameT = npcGameT (npcS0 context), originVoxel = location, target = voxel} : next_sig_q s1}
+
+-- The functions below each carry out one of the steps described by NPC_step.
+attackPlayer :: NPC_context -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
+attackPlayer context location s1 =
+  let health' = health s1 - detDamage (difficulty s1) True (npcS0 context) s1
   in
-  if ticks_left0 char_state == 0 then
-    if (w, u', v') == (truncate (pos_w s0), truncate (pos_u s0), truncate (pos_v s0)) then
-      if attack_mode char_state == True && binaryDice_ 10 s0 == True then
-        if health s1 - damage <= 0 then (w_grid_upd, obj_grid_upd, s1 {health = 0, state_chg = 1, message = 0 : msg8})
-        else (w_grid_upd, obj_grid_upd,
-              s1 {health = health s1 - damage, message = 0 : msg25 ++ message s1,
-                  next_sig_q = Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u, v)} : next_sig_q s1})
-      else (w_grid_upd, obj_grid_upd,
-            s1 {next_sig_q = Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u, v)} : next_sig_q s1})
-    else if direction char_state >= 0 then
-      if isNothing (obj (w_grid ! (-w - 1, u', v'))) == True || (u, v) == (u', v') then
-        (w_grid'2 ++ w_grid_upd,
-         ((w, u, v), (-2, [])) : ((w, u', v'), (-2, [(offset - 10, w), (offset - 9, u'), (offset - 8, v')] ++ fireball_state char_state)) : obj_grid_upd,
-         s1'' s1 d_list (j (dir_vector')) n (j (add_vel_pos fgp dir_vector')) (j 1) (j []) (j [w, u', v', 0, 0, 0]) n 
-              (j (Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u', v')} : next_sig_q s1)))
-      else (w_grid_upd, obj_grid_upd,
-            s1 {next_sig_q = Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u, v)} : next_sig_q s1})
-    else if direction char_state < -4 then ([((-w - 1, u, v), def_w_grid), ((-w - 1, u'' 0, v'' 0), w_grid'6)] ++ w_grid_upd, obj_grid'1 ++ obj_grid_upd, s1_1)
-    else
-      if (w - 1, u', v') == (truncate (pos_w s0), truncate (pos_u s0), truncate (pos_v s0)) then
-        (w_grid_upd, obj_grid_upd,
-         s1'' s1 d_list n n n n n n (j (lastDir char_state)) (j (Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u, v)} : next_sig_q s1)))
-      else ([((-w - 1, u, v), def_w_grid), ((-w, (u'' 1), (v'' 1)), w_grid'7)] ++ w_grid_upd, obj_grid'2 ++ obj_grid_upd, s1_2)
-  else if ticks_left0 char_state == 1 then
-    if direction char_state >= 0 then (w_grid'1 : w_grid_upd, obj_grid_upd, s1_3)
-    else if direction char_state < -4 then
-      if (w + 1, conv_ramp_fill0 !! (1 :: Int), conv_ramp_fill0 !! (2 :: Int)) == (truncate (pos_w s0), truncate (pos_u s0), truncate (pos_v s0)) then
-        (w_grid_upd, obj_grid_upd,
-         s1 {next_sig_q = Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u, v)} : next_sig_q s1})
-      else if objType (obj_grid ! (w + 1, conv_ramp_fill0 !! (1 :: Int), conv_ramp_fill0 !! (2 :: Int))) > 0 then
-        (w_grid_upd, obj_grid_upd,
-         s1 {next_sig_q = Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u, v)} : next_sig_q s1})
-      else (w_grid'4 (-1) ++ w_grid_upd, obj_grid'3 ++ obj_grid_upd, s1_4)
-    else
-      if (w, conv_ramp_fill1 !! (1 :: Int), conv_ramp_fill1 !! (2 :: Int)) == (truncate (pos_w s0), truncate (pos_u s0), truncate (pos_v s0)) then
-        (w_grid_upd, obj_grid_upd,
-         s1 {next_sig_q = Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u, v)} : next_sig_q s1})
-      else if objType (obj_grid ! (w, conv_ramp_fill1 !! (1 :: Int), conv_ramp_fill1 !! (2 :: Int))) > 0 then
-        (w_grid_upd, obj_grid_upd,
-         s1 {next_sig_q = Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u, v)} : next_sig_q s1})
-      else (w_grid'4 0 ++ w_grid_upd, obj_grid'4 ++ obj_grid_upd, s1_5)
-  else if ticks_left0 char_state > 1 then
-    (w_grid'3 : w_grid_upd, obj_grid_upd, s1'' s1 d_list n n n (j (ticks_left0 char_state - 1)) n n n 
-                                          (j (Signal {sigNum = 129, originGameT = fst__ (gameClock s0), originVoxel = location, target = (w, u, v)} : next_sig_q s1)))
-  else throw NPC_feature_not_implemented
+  if health' <= 0 then ([], [], s1 {health = 0, state_chg = 1, message = 0 : msg8})
+  else ([], [], signalNpc context location (npcVoxel context) (s1 {health = health', message = 0 : msg25 ++ message s1}))
+
+waitInVoxel :: NPC_context -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
+waitInVoxel context location s1 = ([], [], signalNpc context location (npcVoxel context) s1)
+
+-- The model placed in the next voxel is a copy of a template held at a fixed position in the map.  This is also the point where the location of the NPC and the
+-- details of any fireball thrown are passed to its GPLC program.
+enterVoxel :: NPC_context -> (Int, Int, Int) -> Int -> Int -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
+enterVoxel context location offset base_id (w, u, v) s1 =
+  let char_state = npcState context s1
+      dir_vector' = walkVector context char_state
+      model_template = (-1, 0, 2)
+      model = updModel context model_template (\m -> placeModel (fg_position char_state) (m {ident_ = charRotation 0 (direction char_state) base_id}))
+      char_state' = char_state {dir_vector = dir_vector', fg_position = add_vel_pos (fg_position char_state) dir_vector', ticks_left0 = 1, fireball_state = [],
+                                node_locations = [w, u, v, 0, 0, 0]}
+  in
+  ([(modelIndex (w, u, v), model), (modelIndex (npcVoxel context), def_w_grid)],
+   [(npcVoxel context, (-2, [])), ((w, u, v), (-2, [(offset - 10, w), (offset - 9, u), (offset - 8, v)] ++ fireball_state char_state))],
+   signalNpc context location (w, u, v) (setNpcState context char_state' s1))
+
+walkWithinVoxel :: NPC_context -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
+walkWithinVoxel context location s1 =
+  let char_state = npcState context s1
+      (fg_w, fg_u, fg_v) = fg_position char_state
+      model_index = modelIndex (npcVoxel context)
+      char_state' = char_state {fg_position = add_vel_pos (fg_position char_state) (dir_vector char_state)}
+  in ([(model_index, updModel context model_index (\m -> m {u__ = fg_u, v__ = fg_v}))], [],
+      signalNpc context location (npcVoxel context) (setNpcState context char_state' s1))
+
+-- While an NPC is on a ramp the ramp is made solid (Obj_grid type 2) and climb_flag is set to 1, which allows the GPLC program to stop calling npc_decision.
+startRamp :: NPC_context -> (Int, Int, Int) -> Int -> Int -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
+startRamp context location offset base_id (ramp_w, ramp_u, ramp_v) s1 =
+  let char_state = npcState context s1
+      dir = direction char_state
+      ramp_voxel = (ramp_w, ramp_u, ramp_v)
+      model = updModel context (modelIndex (npcVoxel context)) (\m -> m {ident_ = charRotation 0 (npc_dir_remap dir) base_id})
+      char_state' = char_state {fg_position = adjustFgPosition (fst__ (npcVoxel context)) ramp_u ramp_v dir, ticks_left0 = 41,
+                                node_locations = [ramp_w, ramp_u, ramp_v, 0, 0, 0]}
+  in
+  ([(modelIndex (npcVoxel context), def_w_grid), (modelIndex ramp_voxel, model)],
+   [(voxel, (2, [])) | voxel <- rampFootprint dir ramp_voxel] ++ [(npcVoxel context, (-2, [])), (ramp_voxel, (-2, [(offset, 1)]))],
+   signalNpc context location ramp_voxel (setNpcState context char_state' s1))
+
+climbRamp :: NPC_context -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
+climbRamp context location s1 =
+  let char_state = npcState context s1
+      model_index = modelIndex (npcVoxel context)
+  in ([(model_index, updModel context model_index (placeModel (rampPosition char_state)))], [],
+      signalNpc context location (npcVoxel context) (setNpcState context (char_state {ticks_left0 = ticks_left0 char_state - 1}) s1))
+
+-- This reverses the changes made to the ramp and climb_flag by startRamp.
+finishRamp :: NPC_context -> (Int, Int, Int) -> Int -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
+finishRamp context location offset (exit_w, exit_u, exit_v) s1 =
+  let char_state = npcState context s1
+      dir = direction char_state
+      exit_voxel = (exit_w, exit_u, exit_v)
+      model_index = modelIndex (npcVoxel context)
+      char_state' = char_state {fg_position = rampPosition char_state, ticks_left0 = 1, node_locations = [exit_w, exit_u, exit_v, 0, 0, 0],
+                                direction = npc_dir_remap dir}
+  in
+  ([(model_index, def_w_grid), (modelIndex exit_voxel, updModel context model_index (placeModel (rampPosition char_state)))],
+   [(voxel, (0, [])) | voxel <- rampFootprint dir (npcVoxel context)] ++ [(npcVoxel context, (-2, [])), (exit_voxel, (-2, [(offset, 0)]))],
+   signalNpc context location exit_voxel (setNpcState context char_state' s1))
+
+-- If the player is in the way at the start of a descent, the NPC goes back to the direction it was walking in before.
+abandonDescent :: NPC_context -> (Int, Int, Int) -> Play_state1 -> NPC_step_result
+abandonDescent context location s1 =
+  let char_state = npcState context s1
+  in ([], [], signalNpc context location (npcVoxel context) (setNpcState context (char_state {direction = lastDir char_state}) s1))
 
 -- The centipede NPCs have a modular design whereby a separate GPLC script drives each node, or centipede segment.  Only the head node calls npcDecision but all
 -- nodes call cpede_move.  A signal relay is formed in that signals sent by the head propagate along the tail and drive script runs and thereby movement.

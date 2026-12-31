@@ -30,10 +30,11 @@ saveGame w_grid_diffs0 w_grid_diffs1 f_grid_diffs0 f_grid_diffs1 obj_grid_diffs0
       obj_grid_bstring = wrappedSaveArrayDiff1 (obj_grid_diffs0 SEQ.>< obj_grid_diffs1)
   in
   if CFG.saveGameTest (CFG.debug conf_reg) == "y" then do
-    putStr ("\nsaveGame : w_grid_diffs0 : " ++ show w_grid_diffs0)
-    putStr ("\nsaveGame : f_grid_diffs0 : " ++ show f_grid_diffs0)
-    putStr ("\nsaveGame : obj_grid_diffs0 : " ++ show obj_grid_diffs0)
-    return 0
+    putStr ("\n\nsaveGame : w_grid_diffs0 : " ++ show w_grid_diffs0)
+    putStr ("\n\nsaveGame : f_grid_diffs0 : " ++ show f_grid_diffs0)
+    putStr ("\n\nsaveGame : obj_grid_diffs0 : " ++ show obj_grid_diffs0)
+    saveArrayDiff0 0 ([], []) w_grid_bstring f_grid_bstring obj_grid_bstring
+                   (labelPlayStateEncoding (encode s0)) (labelPlayStateEncoding (encode s1)) conf_reg s0
   else do
     saveArrayDiff0 0 ([], []) w_grid_bstring f_grid_bstring obj_grid_bstring
                    (labelPlayStateEncoding (encode s0)) (labelPlayStateEncoding (encode s1)) conf_reg s0
