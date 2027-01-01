@@ -1,8 +1,8 @@
-The following changes have made use of AI assistance.
+The following changes have been made with the use of AI assistance.
 
 commit b74f9e187a65c37044437122b7a06a35a43f64f0 (09/11/2026): Fix to face triangulation in ImportModel
 
 commit 3580578dd617898bddbc61828e80b7863599472c (31/12/2026): Committing to assist comparison with previous version
 
-This commit
+commit 88f6764d738035a5f4f99d27fa69975fce224ea4 (31/12/2026): npcDecision and npcMove within GameLogic have been refactored
 
